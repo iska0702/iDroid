@@ -3,6 +3,7 @@
 package dev.idroid.panel;
 
 import android.app.Activity;
+import android.content.res.Configuration;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.KeyEvent;
@@ -31,7 +32,7 @@ public final class MainActivity extends Activity {
     private android.media.AudioManager audio;
     private int maxVolume;
     private float guestVolume = -1;  // iOS's, the last said
-    private float sentVolume = -1;   // what the phone last told iOS
+    private volatile float sentVolume = -1;   // what the phone last told the guest
     private volatile long guestAt;   // when iOS's last came
     private PanelView panel;
     private GuestQuickActions quickActions;
@@ -39,6 +40,8 @@ public final class MainActivity extends Activity {
     private Kernel.EndListener end;  // Kernel.onEnd while this activity is the one
     private boolean watch;
     private boolean mac;
+    private android.widget.FrameLayout macRoot;
+    private int lastDensityDpi;
     private MacControls macControls;
     private MacExternalDisplay macExternal;
     private Thread bootWatch;  // the boot's end, if this app process started it (watchBoot)
@@ -57,13 +60,38 @@ public final class MainActivity extends Activity {
     /** macOS desktop overlay around the panel: floating IME keyboard + Mac modifier bar. */
     private android.view.View withMacControls(PanelView panel) {
         android.widget.FrameLayout all = new android.widget.FrameLayout(this);
+        macRoot = all;
         all.addView(panel);
         macControls = new MacControls(this, () -> link);
-        macExternal = new MacExternalDisplay(this, panel, macControls::setExternalDisplay,
-                macControls::handleKeyEvent);
+        macExternal = new MacExternalDisplay(this, panel,
+                (available, active, label) -> {
+                    if (macControls != null) macControls.setExternalDisplay(available, active, label);
+                },
+                event -> macControls != null && macControls.handleKeyEvent(event));
         macControls.setOnExternalToggle(macExternal::toggle);
         all.addView(macControls);
         return all;
+    }
+
+    private void syncMacDisplay() {
+        if (!mac) return;
+        int displayId = MacExternalDisplay.activityDisplayId(this);
+        MacExternalDisplay.setLaunchDisplayId(displayId);
+        setRequestedOrientation(displayId == android.view.Display.DEFAULT_DISPLAY
+                ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                : android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+        if (macExternal != null) macExternal.onActivityDisplayChanged();
+    }
+
+    private void rebuildMacControls() {
+        boolean wasOpen = macControls.isKeyboardOpen();
+        if (wasOpen) macControls.setKeyboardOpen(false);
+        macRoot.removeView(macControls);
+        macControls = new MacControls(this, () -> link);
+        if (macExternal != null) macControls.setOnExternalToggle(macExternal::toggle);
+        macRoot.addView(macControls);
+        if (wasOpen) macControls.setKeyboardOpen(true);
+        if (macExternal != null) macExternal.refreshState();
     }
 
     private final Runnable reapplyImmersive = () -> {
@@ -89,6 +117,7 @@ public final class MainActivity extends Activity {
                 runOnUiThread(this::finishAndRemoveTask);
                 return;
             }
+            if (mac) MacExternalDisplay.setLaunchDisplayId(MacExternalDisplay.activityDisplayId(this));
             android.content.Context app = getApplicationContext();
             Kernel.boot(app);
             runOnUiThread(() -> {
@@ -107,9 +136,12 @@ public final class MainActivity extends Activity {
         Device device = Device.current(this);
         watch = device == Device.WATCH;
         mac = device == Device.MAC;
-        setRequestedOrientation(mac
-                ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                : android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+        lastDensityDpi = getResources().getConfiguration().densityDpi;
+        if (mac) {
+            syncMacDisplay();
+        } else {
+            setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+        }
         panel = new PanelView(this);
         link = new PanelLink(panel, this);
         panel.setLink(link);
@@ -450,6 +482,7 @@ public final class MainActivity extends Activity {
     public void onPictureInPictureModeChanged(boolean small, android.content.res.Configuration config) {
         super.onPictureInPictureModeChanged(small, config);
         if (panel == null) return;
+        if (quickActions != null) quickActions.setActive(resumed && !small);
         // The panel and audio stay connected until onStop. Release capture while minimized.
         if (small) {
             panel.cancelTouches();
@@ -467,9 +500,23 @@ public final class MainActivity extends Activity {
     }
 
     @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        syncMacDisplay();
+        if (newConfig.densityDpi != lastDensityDpi) {
+            lastDensityDpi = newConfig.densityDpi;
+            if (panel != null) panel.onDensityChanged();
+            if (watchCase != null) watchCase.onDensityChanged();
+            if (mac && macRoot != null && macControls != null) rebuildMacControls();
+        }
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
         resumed = true;
+        syncMacDisplay();
+        if (quickActions != null) quickActions.setActive(!isInPictureInPictureMode());
         if (panel != null && !isInPictureInPictureMode()) openCameraLink();
         updatePip();
         WindowBrightness.apply(this);
@@ -482,7 +529,7 @@ public final class MainActivity extends Activity {
         View decor = getWindow().peekDecorView();
         if (decor != null) decor.removeCallbacks(reapplyImmersive);
         pendingQuickActions = false;
-        if (quickActions != null) quickActions.close();
+        if (quickActions != null) quickActions.setActive(false);
         super.onPause();
     }
 
@@ -545,6 +592,7 @@ public final class MainActivity extends Activity {
         startLink.ringer(audio.getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL);
         final AudioLink startSound = new AudioLink();
         sound = startSound;
+        syncMacDisplay();
         new Thread(() -> {  // (it looks for a running system over the network first)
             boolean first = Setup.firstBoot(app);  // before the boot: it makes what tells
             BootStats previous = Kernel.stats;
@@ -571,8 +619,9 @@ public final class MainActivity extends Activity {
             if (state == Kernel.State.RUNNING && Kernel.started()) watchBoot(app);
         }, "boot").start();
         if (!isInPictureInPictureMode()) openCameraLink();
-        haptics = HapticLink.open(this);
-        volume = new VolumeLink(new java.io.File(getFilesDir(), "volume.sock").getPath(), this::onGuestVolume);
+        haptics = HapticLink.open(this, startSound::outputLatencyMs);
+        volume = new VolumeLink(new java.io.File(Kernel.home(this), "volume.sock").getPath(),
+                this::onGuestVolume, mac ? this::syncMacVolume : null);
         volume.start();
         audio.registerAudioDeviceCallback(deviceCallback, volumeHandler);
         volumeHandler.postDelayed(volumePoll, 1000);
@@ -652,6 +701,14 @@ public final class MainActivity extends Activity {
             camera.permissionResult(results.length != 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED);
     }
 
+    /** Seeds macOS with Android's current media volume whenever the volume link connects. */
+    private void syncMacVolume() {
+        float v = audio.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) / (float) maxVolume;
+        sentVolume = v;
+        VolumeLink l = volume;
+        if (l != null) l.set(v);
+    }
+
     /**
      * iOS's volume: the phone's media volume follows it, so the sound heard is the volume the
      * iOS HUD shows (the keys are iOS's, and its HUD is the one that appears).
@@ -697,6 +754,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         if (Kernel.onEnd == end) Kernel.onEnd = null;
+        if (mac && isFinishing()) MacExternalDisplay.setLaunchDisplayId(android.view.Display.DEFAULT_DISPLAY);
         super.onDestroy();
     }
 }
